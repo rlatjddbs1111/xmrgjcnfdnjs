@@ -1,4 +1,3 @@
-// 우측 에디터의 App.jsx 전체 코드를 복사해 src/App.jsx에 붙여넣어 주세요.
 import React, { useState, useRef, useEffect, useCallback } from 'react';
 import {
   Monitor,
@@ -423,13 +422,13 @@ async function analyzeScreenWithGemini({ base64Image, mimeType = 'image/jpeg', t
     (typeof window !== 'undefined' && window.__ENV__ && window.__ENV__.VITE_GEMINI_API_KEY) ||
     '';
   const apiKey = customApiKey || envKey || '';
-  const apiUrl = `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${apiKey}`;
+  const candidateModels = ['gemini-3.5-flash-lite', 'gemini-2.5-flash-lite'];
 
   const trackLabel = track === 'patent' ? '특허출원' : '디자인출원';
   const refContext =
-    refInfo.titleKr || refInfo.titleEn || refInfo.claimCount || refInfo.fileName
+    refInfo && (refInfo.titleKr || refInfo.titleEn || refInfo.claimCount || refInfo.fileName)
       ? `
-[학생이 사전에 입력한 기준 정보 - 화면과 일치하는지 대조할 것]
+[학생이 사전에 입력한 기준 정보 - 화면과 대조하여 불일치 시 경고할 것]
 - 국문 발명의 명칭: ${refInfo.titleKr || '(미입력)'}
 - 영문 발명의 명칭: ${refInfo.titleEn || '(미입력)'}
 - 청구항 수: ${refInfo.claimCount || '(미입력)'}
@@ -527,33 +526,46 @@ async function analyzeScreenWithGemini({ base64Image, mimeType = 'image/jpeg', t
     }
   };
 
-  let delay = 1000;
-  for (let attempt = 0; attempt < 4; attempt++) {
-    const response = await fetch(apiUrl, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload)
-    });
+  let lastError = null;
 
-    if (response.ok) {
-      const data = await response.json();
-      const rawText = data?.candidates?.[0]?.content?.parts?.[0]?.text;
-      if (!rawText) throw new Error('AI 응답 본문이 비어 있습니다.');
-      return JSON.parse(rawText);
-    }
+  for (const modelName of candidateModels) {
+    const apiUrl = `https://generativelanguage.googleapis.com/v1beta/models/${modelName}:generateContent?key=${apiKey}`;
+    let delay = 1000;
 
-    if (response.status === 429 || response.status >= 500) {
-      if (attempt < 3) {
-        await new Promise((res) => setTimeout(res, delay));
-        delay *= 2;
-        continue;
+    for (let attempt = 0; attempt < 4; attempt++) {
+      const response = await fetch(apiUrl, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload)
+      });
+
+      if (response.ok) {
+        const data = await response.json();
+        const rawText = data?.candidates?.[0]?.content?.parts?.[0]?.text;
+        if (!rawText) throw new Error('AI 응답 본문이 비어 있습니다.');
+        return JSON.parse(rawText);
       }
-    }
 
-    const errBody = await response.text();
-    throw new Error(`API 오류 (${response.status}): ${errBody}`);
+      const errBody = await response.text();
+      lastError = new Error(`API 오류 (${response.status}): ${errBody}`);
+
+      if (response.status === 404) {
+        break;
+      }
+
+      if (response.status === 429 || response.status >= 500) {
+        if (attempt < 3) {
+          await new Promise((res) => setTimeout(res, delay));
+          delay *= 2;
+          continue;
+        }
+      }
+
+      throw lastError;
+    }
   }
-  throw new Error('요청 한도를 초과했습니다. 잠시 후 다시 시도해주세요.');
+
+  throw lastError || new Error('사용 가능한 Gemini 모델을 찾을 수 없습니다.');
 }
 
 // ============================================================================
