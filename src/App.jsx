@@ -417,9 +417,15 @@ const FAQ_ITEMS = [
 // 3. Gemini Vision API 호출 함수 (Exponential Backoff + Structured Output)
 // ============================================================================
 async function analyzeScreenWithGemini({ base64Image, mimeType = 'image/jpeg', track, refInfo, customApiKey }) {
+  let viteEnvKey = '';
+  try {
+    viteEnvKey = import.meta.env?.VITE_GEMINI_API_KEY || '';
+  } catch {
+    viteEnvKey = '';
+  }
   const envKey =
+    viteEnvKey ||
     (typeof process !== 'undefined' && process.env && (process.env.VITE_GEMINI_API_KEY || process.env.REACT_APP_GEMINI_API_KEY)) ||
-    (typeof window !== 'undefined' && window.__ENV__ && window.__ENV__.VITE_GEMINI_API_KEY) ||
     '';
   const apiKey = customApiKey || envKey || '';
   const candidateModels = ['gemini-3.5-flash-lite', 'gemini-2.5-flash-lite'];
@@ -579,13 +585,14 @@ export default function App() {
   // 화면공유 & 실제 캡처/업로드 이미지 상태
   const videoRef = useRef(null);
   const canvasRef = useRef(null);
+  const diffCanvasRef = useRef(null);
   const fileInputRef = useRef(null);
-  const lastSignatureRef = useRef('');
+  const lastPixelHashRef = useRef('');
   const lastSpokenWarningRef = useRef('');
 
   const [isSharing, setIsSharing] = useState(false);
   const [isPaused, setIsPaused] = useState(false);
-  const [autoAnalyze, setAutoAnalyze] = useState(true);
+  const [autoAnalyze, setAutoAnalyze] = useState(false);
   const [isAnalyzing, setIsAnalyzing] = useState(false);
   const [voiceEnabled, setVoiceEnabled] = useState(true);
   const [uploadedPreviewImage, setUploadedPreviewImage] = useState(null);
@@ -703,7 +710,7 @@ export default function App() {
         stopScreenShare();
       };
 
-      lastSignatureRef.current = '';
+      lastPixelHashRef.current = '';
       setIsSharing(true);
       setIsPaused(false);
     } catch (err) {
@@ -735,18 +742,18 @@ export default function App() {
     }
     setIsSharing(false);
     setIsPaused(false);
-    lastSignatureRef.current = '';
+    lastPixelHashRef.current = '';
   };
 
   // 실제 AI Vision 분석 실행 공통 로직
   const runVisionAnalysis = useCallback(
-    async (dataUrl, force = false) => {
+    async (dataUrl, force = false, pixelHash = '') => {
       if (isAnalyzing) return;
 
-      // 화면 변화 감지 (동일 프레임 중복 호출 방지)
-      const signature = `${dataUrl.length}_${dataUrl.slice(1200, 1450)}_${dataUrl.slice(-400)}`;
-      if (!force && signature === lastSignatureRef.current) return;
-      lastSignatureRef.current = signature;
+      // 화면 변화 감지 (동일 화면 중복 호출 및 무료 쿼터 소진 방지)
+      const signature = pixelHash || `${dataUrl.length}_${dataUrl.slice(1200, 1450)}_${dataUrl.slice(-400)}`;
+      if (!force && signature === lastPixelHashRef.current) return;
+      lastPixelHashRef.current = signature;
 
       const mimeMatch = dataUrl.match(/^data:(image\/[a-zA-Z0-9+.-]+);base64,/);
       const mimeType = mimeMatch ? mimeMatch[1] : 'image/jpeg';
@@ -767,8 +774,19 @@ export default function App() {
         setAnalysisResult(result);
         setLastAnalyzedTime(new Date().toLocaleTimeString('ko-KR', { hour12: false }));
 
+        if (result.is_sensitive_popup) {
+          setIsPaused(true);
+        }
+
         if (result.step_number >= 1 && result.step_number <= 8) {
           setSelectedStep(result.step_number);
+        }
+
+        // 공동인증서 비밀번호 창 감지 시 자동으로 분석 일시정지 (개인정보 보호)
+        if (result.is_sensitive_popup && isSharing) {
+          setIsPaused(true);
+          speakWarning('공동인증서 비밀번호 입력 창이 감지되어 화면 분석을 자동으로 일시 정지했습니다.');
+          return;
         }
 
         if (result.is_trap_detected && result.warning_message) {
@@ -778,14 +796,18 @@ export default function App() {
         }
       } catch (err) {
         setApiError(err.message || '화면 분석 중 오류가 발생했습니다.');
+        // API 키 미설정 또는 권한 오류 시 불필요한 반복 호출 방지 위해 자동 감지 일시 해제
+        if (String(err.message).includes('API Key') || String(err.message).includes('403')) {
+          setAutoAnalyze(false);
+        }
       } finally {
         setIsAnalyzing(false);
       }
     },
-    [isAnalyzing, track, refInfo, customApiKey, speakWarning]
+    [isAnalyzing, isSharing, track, refInfo, customApiKey, speakWarning]
   );
 
-  // 비디오 프레임 캡처 후 분석 요청
+  // 비디오 프레임 캡처 후 분석 요청 (32x18 저해상도 픽셀 비교로 미세 노이즈 무시)
   const captureVideoAndAnalyze = useCallback(
     (force = false) => {
       if (!isSharing || isPaused || !videoRef.current || !canvasRef.current) return;
@@ -793,6 +815,28 @@ export default function App() {
       const canvas = canvasRef.current;
       if (video.videoWidth === 0) return;
 
+      // 1) 화면 변화 감지용 초소형 캔버스(32x18)로 실질적 화면 전환 여부 계산
+      if (!diffCanvasRef.current) {
+        diffCanvasRef.current = document.createElement('canvas');
+        diffCanvasRef.current.width = 32;
+        diffCanvasRef.current.height = 18;
+      }
+      const dCtx = diffCanvasRef.current.getContext('2d', { willReadFrequently: true });
+      let pixelHash = '';
+      if (dCtx) {
+        dCtx.drawImage(video, 0, 0, 32, 18);
+        const pixels = dCtx.getImageData(0, 0, 32, 18).data;
+        const buckets = [];
+        for (let i = 0; i < pixels.length; i += 16) {
+          // 밝기를 16단계로 양자화해 커서 깜빡임 등 미세 변화 무시
+          buckets.push(Math.floor((pixels[i] + pixels[i + 1] + pixels[i + 2]) / 48));
+        }
+        pixelHash = buckets.join('');
+      }
+
+      if (!force && pixelHash && pixelHash === lastPixelHashRef.current) return;
+
+      // 2) 실제 변화가 감지된 경우에만 고해상도(1280px) 캡처 후 AI 전송
       const scale = Math.min(1, 1280 / video.videoWidth);
       canvas.width = Math.round(video.videoWidth * scale);
       canvas.height = Math.round(video.videoHeight * scale);
@@ -802,18 +846,16 @@ export default function App() {
       ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
 
       const dataUrl = canvas.toDataURL('image/jpeg', 0.75);
-      runVisionAnalysis(dataUrl, force);
+      runVisionAnalysis(dataUrl, force, pixelHash);
     },
     [isSharing, isPaused, runVisionAnalysis]
   );
 
-  // 2.5초 주기 자동 화면 감지 (실시간 화면공유 중일 때)
+  // 8초 주기 자동 화면 감지 (사용자가 직접 자동 감지를 켠 경우에만 동작)
   useEffect(() => {
     if (!isSharing || isPaused || !autoAnalyze) return;
-    const initialTimer = setTimeout(() => captureVideoAndAnalyze(true), 600);
-    const interval = setInterval(() => captureVideoAndAnalyze(false), 2500);
+    const interval = setInterval(() => captureVideoAndAnalyze(false), 8000);
     return () => {
-      clearTimeout(initialTimer);
       clearInterval(interval);
     };
   }, [isSharing, isPaused, autoAnalyze, captureVideoAndAnalyze]);
@@ -1233,35 +1275,47 @@ export default function App() {
                   </p>
                   <button
                     onClick={() => setIsPaused(false)}
-                    className="bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-bold px-4 py-2 rounded-xl text-xs"
+                    className="inline-flex items-center gap-2 bg-emerald-500 hover:bg-emerald-400 text-slate-950 px-4 py-2 rounded-xl text-xs font-bold transition"
                   >
-                    입력 완료 — 화면 분석 재개
+                    <PlayCircle className="w-4 h-4" />
+                    <span>분석 재개하기</span>
                   </button>
                 </div>
               )}
             </div>
 
-            {/* 하단 상태바 (실제 입력 안내 및 자동 감지 설정) */}
+            {/* 하단 상태바 (수동 검사 메인 버튼 및 선택적 자동 감지) */}
             <div className="px-4 py-3 bg-slate-50 border-t border-slate-200 flex flex-wrap items-center justify-between gap-3 text-xs">
-              <div className="flex items-center gap-4">
-                <label className="flex items-center gap-2 cursor-pointer text-slate-700 font-medium">
+              <div className="flex flex-wrap items-center gap-3">
+                {isSharing && !isPaused && (
+                  <button
+                    onClick={() => captureVideoAndAnalyze(true)}
+                    disabled={isAnalyzing}
+                    className="flex items-center gap-1.5 bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white px-3.5 py-2 rounded-xl font-bold shadow-sm transition"
+                  >
+                    <RefreshCw className={`w-3.5 h-3.5 ${isAnalyzing ? 'animate-spin' : ''}`} />
+                    <span>{isAnalyzing ? 'AI가 화면 판독 중...' : '현재 화면 AI 검사하기 (1회 호출)'}</span>
+                  </button>
+                )}
+
+                <label className="flex items-center gap-2 cursor-pointer text-slate-600 font-medium">
                   <input
                     type="checkbox"
                     checked={autoAnalyze}
                     onChange={(e) => setAutoAnalyze(e.target.checked)}
                     className="rounded text-indigo-600 focus:ring-indigo-500"
                   />
-                  <span>공유 중 2.5초마다 자동 화면 감지</span>
+                  <span>8초마다 자동 감시 (토큰 절약 모드)</span>
                 </label>
                 {lastAnalyzedTime && (
-                  <span className="text-slate-400">마지막 AI 판독: {lastAnalyzedTime}</span>
+                  <span className="text-slate-400">마지막 판독: {lastAnalyzedTime}</span>
                 )}
               </div>
 
               <div className="flex items-center gap-1.5 text-slate-500">
                 <ClipboardPaste className="w-3.5 h-3.5 text-indigo-600" />
                 <span>
-                  팁: 특허로 화면 캡처 후 <strong className="text-slate-700">Ctrl+V</strong>를 누르면 즉시 분석됩니다
+                  캡처 후 <strong className="text-slate-700">Ctrl+V</strong> 붙여넣기도 즉시 판독됩니다
                 </span>
               </div>
             </div>
